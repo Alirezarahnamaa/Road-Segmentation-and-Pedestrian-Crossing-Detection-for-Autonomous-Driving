@@ -50,8 +50,7 @@ The pipeline consists of the following stages:
 ### 1. Clone the repository
 
 ```bash
-git clone https://github.com/YOUR_USERNAME/YOUR_REPOSITORY.git
-cd YOUR_REPOSITORY
+git clone [https://github.com/YOUR_USERNAME/YOUR_REPOSITORY.git](https://github.com/Alirezarahnamaa/Road-Segmentation-and-Pedestrian-Crossing-Detection-for-Autonomous-Driving.git)
 ```
 
 ### 2. Install dependencies
