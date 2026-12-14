@@ -177,7 +177,7 @@ sam3_processor
 After loading SAM 3, execute:
 
 ```bash
-python autonomous_driving_pipeline.py
+python Crossing_Detection.py
 ```
 
 If using Google Colab or Jupyter Notebook, execute the SAM 3 initialization cell first, followed by the pipeline code.
@@ -220,7 +220,7 @@ The pipeline reports:
 ```text
 road-segmentation-pedestrian-crossing/
 │
-├── autonomous_driving_pipeline.py
+├── Crossing_Detection.py
 │
 ├── README.md
 │
