@@ -152,9 +152,8 @@ radius = 8
 
 The road overlap ratio is calculated as:
 
-\[
-R = \frac{\text{Number of road pixels}}{\text{Total pixels in the local region}}
-\]
+Number of road pixels/Total pixels in the local region
+
 
 A pedestrian is classified as being on the road when:
 
