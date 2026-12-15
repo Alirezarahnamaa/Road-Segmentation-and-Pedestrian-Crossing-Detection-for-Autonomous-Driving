@@ -1,4 +1,4 @@
-# Road Segmentation and Pedestrian Crossing Detection for Autonomous Driving
+# VLM Road Segmentation and Pedestrian Crossing Detection for Autonomous Driving
 
 ## Overview
 
