@@ -3,9 +3,11 @@
 ## Overview
 The system uses **Meta's Segment Anything Model 3 (SAM 3)** for both road segmentation and pedestrian detection. A custom IoU-based tracker follows pedestrians across video frames, estimates their movement, and checks whether their foot positions overlap with the segmented road.
 
+*Output of video_0156 from the JAAD dataset:*
 <p align="center">
   <img src="images/output.gif" width="700">
 </p>
+
 ## Key Features
 
 - **Road Segmentation:** Uses SAM 3 text prompts to identify paved and unpaved roads.
