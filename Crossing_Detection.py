@@ -1,42 +1,35 @@
-
-import os
-import glob
+from datetime import datetime
 import cv2
 import torch
 import numpy as np
-import matplotlib.pyplot as plt
-
 from PIL import Image
-from ultralytics import YOLO
+from pathlib import Path
+from collections import defaultdict, deque
+
+from sam3.model_builder import build_sam3_image_model
+from sam3.model.sam3_image_processor import Sam3Processor
 
 
 
+OUTPUT_PATH = r"...\SAMoutput_crossing_detection.mp4"
+VIDEO_PATH = r"...\input_video.mp4"
 
-IMAGE_FOLDER = "/content/videos/6" #change path to your folder with frames
-YOLO_MODEL = "yolov8n.pt"
+SAM_EVERY_N_FRAMES = 1
+n = 1
+size_offset = False  # Set to True to use a cropped region
+PERSON_CONFIDENCE = 0.50
+PERSON_MIN_MASK_AREA = 80
+TRACK_IOU_THRESHOLD = 0.20
+TRACK_MAX_AGE = 40
+ROAD_MASK_THRESHOLD = 0.25
 
-ROAD_PROMPT = "unpaved or paved road" # other options for prompt: "road", "drivable road surface"
+FOOT_ROAD_THRESHOLD = 0.2
+
+TRACK_HISTORY = 50
 
 DEVICE = "cuda" if torch.cuda.is_available() else "cpu"
 
-CONFIDENCE_THRESHOLD = 0.25
-MIN_ROAD_AREA = 500
 
-
-# 1. CHECK SAM 3
-
-def check_sam3():
-
-    if "sam3_model" not in globals() or "sam3_processor" not in globals():
-        raise RuntimeError(
-            "SAM 3 is not loaded. Run your SAM 3 loading cell first."
-        )
-
-    print("SAM 3 ready!")
-    print("Using device:", DEVICE)
-
-
-# 2. REMOVE SMALL ROAD REGIONS
 def remove_small_road_regions(road_mask, min_area=500):
 
     binary = (road_mask > 0).astype(np.uint8)
@@ -52,22 +45,81 @@ def remove_small_road_regions(road_mask, min_area=500):
     if num_labels <= 1:
         return cleaned_mask
 
-    for label in range(1, num_labels):
+    areas = stats[1:, cv2.CC_STAT_AREA]
 
-        area = stats[label, cv2.CC_STAT_AREA]
+    largest_label = 1 + np.argmax(areas)
 
-        if area >= min_area:
-            cleaned_mask[labels == label] = 255
+    cleaned_mask[labels == largest_label] = 255
 
     return cleaned_mask
 
 
-# 3. SAM 3 ROAD SEGMENTATION
-def segment_road_sam3(image_rgb):
+def enhance_image(image):
 
-    pil_img = Image.fromarray(
-        image_rgb.astype(np.uint8)
+    lab = cv2.cvtColor(image, cv2.COLOR_RGB2LAB)
+
+    l, a, b = cv2.split(lab)
+
+    clahe = cv2.createCLAHE(
+        clipLimit= 3.0,
+        tileGridSize=(8, 8)
+    )
+
+    l = clahe.apply(l)
+
+    enhanced = cv2.merge((l, a, b))
+
+    enhanced = cv2.cvtColor(
+        enhanced,
+        cv2.COLOR_LAB2RGB
+    )
+
+
+    alpha = 0.7  
+    beta = 25   
+
+    enhanced = cv2.convertScaleAbs(
+        enhanced,
+        alpha=alpha,
+        beta=beta
+    )
+
+    return enhanced
+
+
+def load_models():
+
+    print("Device:", DEVICE)
+
+    if DEVICE == "cuda":
+        print("GPU:", torch.cuda.get_device_name(0))
+
+    sam3_model = build_sam3_image_model(
+        checkpoint_path=r"...\sam3.pt",
+        device=DEVICE
+    )
+
+    sam3_model.eval()
+
+    sam3_processor = Sam3Processor(sam3_model)
+
+    print("\nSAM 3 loaded successfully.")
+
+    return sam3_model, sam3_processor
+
+
+def get_sam3_mask(processor, frame_rgb, CONFIDENCE_THRESHOLD=ROAD_MASK_THRESHOLD):
+    CONFIDENCE_THRESHOLD = CONFIDENCE_THRESHOLD
+    image = Image.fromarray(
+        frame_rgb.astype(np.uint8)
     ).convert("RGB")
+
+    prompts = ["road", "paved road","unpaved road"]
+
+    road_mask = np.zeros(
+        frame_rgb.shape[:2],
+        dtype=np.uint8
+    )
 
     with torch.inference_mode():
 
@@ -78,485 +130,569 @@ def segment_road_sam3(image_rgb):
                 dtype=torch.bfloat16
             ):
 
-                inference_state = sam3_processor.set_image(
-                    pil_img
-                )
+                state = processor.set_image(image)
 
-                output = sam3_processor.set_text_prompt(
-                    state=inference_state,
-                    prompt=ROAD_PROMPT
-                )
+                for prompt in prompts:
+
+                    output = processor.set_text_prompt(
+                        state=state,
+                        prompt=prompt
+                    )
+
+                    scores = output["scores"]
+                    masks = output["masks"]
+
+                    CONFIDENCE_THRESHOLD = CONFIDENCE_THRESHOLD
+
+                    valid_indices = scores >= CONFIDENCE_THRESHOLD
+
+                    masks = masks[valid_indices]
+
+
+                    if masks is None or masks.numel() == 0:
+                        continue
+
+                    combined_mask = masks.bool().any(dim=0)
+
+                    mask = (
+                        combined_mask.squeeze()
+                        .float()
+                        .cpu()
+                        .numpy()
+                    )
+
+                    if mask.ndim != 2:
+                        continue
+
+                    mask = cv2.resize(
+                        mask,
+                        (frame_rgb.shape[1], frame_rgb.shape[0]),
+                        interpolation=cv2.INTER_NEAREST
+                    )
+
+                    road_mask = np.maximum(
+                        road_mask,
+                        (mask > 0).astype(np.uint8)
+                    )
 
         else:
 
-            inference_state = sam3_processor.set_image(
-                pil_img
-            )
+            state = processor.set_image(image)
 
-            output = sam3_processor.set_text_prompt(
-                state=inference_state,
-                prompt=ROAD_PROMPT
-            )
+            for prompt in prompts:
 
-    masks = output["masks"]
+                output = processor.set_text_prompt(
+                    state=state,
+                    prompt=prompt
+                )
 
-    road_mask = np.zeros(
-        image_rgb.shape[:2],
-        dtype=np.uint8
-    )
+                masks = output.get("masks")
 
-    if masks is None or masks.numel() == 0:
-        return road_mask
+                if masks is None or masks.numel() == 0:
+                    continue
 
-    combined_mask = masks.bool().any(dim=0)
+                combined_mask = masks.bool().any(dim=0)
 
-    road_mask = (
-        combined_mask.squeeze()
-        .cpu()
-        .numpy()
-        .astype(np.uint8) * 255
-    )
+                mask = (
+                    combined_mask.squeeze()
+                    .float()
+                    .cpu()
+                    .numpy()
+                )
 
-    kernel = np.ones((5, 5), np.uint8)
+                if mask.ndim != 2:
+                    continue
 
-    road_mask = cv2.morphologyEx(
-        road_mask,
-        cv2.MORPH_CLOSE,
-        kernel
-    )
+                mask = cv2.resize(
+                    mask,
+                    (frame_rgb.shape[1], frame_rgb.shape[0]),
+                    interpolation=cv2.INTER_NEAREST
+                )
 
-    road_mask = cv2.morphologyEx(
-        road_mask,
-        cv2.MORPH_OPEN,
-        kernel
-    )
+                road_mask = np.maximum(
+                    road_mask,
+                    (mask > 0).astype(np.uint8)
+                )
 
     return road_mask
 
+def get_sam3_person_detections(processor, frame_rgb,
+                               confidence_threshold=PERSON_CONFIDENCE):    
+    image = Image.fromarray(frame_rgb.astype(np.uint8)).convert("RGB")
+    detections = []
 
-# 4. IMAGE ENHANCEMENT
-def enhance_image(image):
-
-    hsv = cv2.cvtColor(
-        image,
-        cv2.COLOR_RGB2HSV
-    )
-
-    hsv[:, :, 1] = cv2.equalizeHist(
-        hsv[:, :, 1]
-    )
-
-    enhanced = cv2.cvtColor(
-        hsv,
-        cv2.COLOR_HSV2RGB
-    )
-
-    lab = cv2.cvtColor(
-        enhanced,
-        cv2.COLOR_RGB2LAB
-    )
-
-    l, a, b = cv2.split(lab)
-
-    clahe = cv2.createCLAHE(
-        clipLimit=2.0,
-        tileGridSize=(8, 8)
-    )
-
-    l = clahe.apply(l)
-
-    lab = cv2.merge((l, a, b))
-
-    enhanced = cv2.cvtColor(
-        lab,
-        cv2.COLOR_LAB2RGB
-    )
-
-    return enhanced
-
-
-# 5. ROAD BOUNDARIES AND VANISHING POINT
-def extract_road_lines(frame_road_mask, annotated):
-
-    h, w = frame_road_mask.shape
-
-    left_points = []
-    right_points = []
-
-    for y in range(int(h * 0.30), h, 5):
-
-        row = frame_road_mask[y, :]
-
-        road_pixels = np.where(row > 0)[0]
-
-        if len(road_pixels) > 10:
-
-            left_x = road_pixels[0]
-            right_x = road_pixels[-1]
-
-            left_points.append((left_x, y))
-            right_points.append((right_x, y))
-
-            cv2.circle(
-                annotated,
-                (left_x, y),
-                2,
-                (0, 255, 0),
-                -1
+    with torch.inference_mode():
+        if DEVICE == "cuda":
+            inference_context = torch.autocast(
+                device_type="cuda", dtype=torch.bfloat16
             )
+        else:
+            from contextlib import nullcontext
+            inference_context = nullcontext()
 
-            cv2.circle(
-                annotated,
-                (right_x, y),
-                2,
-                (0, 0, 255),
-                -1
-            )
+        with inference_context:
+            state = processor.set_image(image)
 
-    def fit_line(points):
+            for prompt in ("person", "pedestrian"):
+                output = processor.set_text_prompt(
+                    state=state,
+                    prompt=prompt
+                )
 
-        if len(points) < 2:
-            return None
+                scores = output.get("scores")
+                masks = output.get("masks")
 
-        pts = np.array(points)
+                if masks is None or masks.numel() == 0:
+                    continue
 
-        ys = pts[:, 1]
-        xs = pts[:, 0]
+                masks = masks.detach()
+                if scores is not None:
+                    scores = scores.detach().reshape(-1)
 
-        a, b = np.polyfit(ys, xs, 1)
+                if masks.ndim == 2:
+                    masks = masks.unsqueeze(0)
+                elif masks.ndim == 4 and masks.shape[1] == 1:
+                    masks = masks[:, 0]
+                elif masks.ndim == 4 and masks.shape[-1] == 1:
+                    masks = masks[..., 0]
 
-        return a, b
+                for index in range(masks.shape[0]):
+                    confidence = (
+                        float(scores[index].float().cpu().item())
+                        if scores is not None and index < scores.numel()
+                        else 1.0
+                    )
+                    if confidence < confidence_threshold:
+                        continue
 
-    left_line = fit_line(left_points)
-    right_line = fit_line(right_points)
+                    mask = masks[index].squeeze().float().cpu().numpy()
+                    if mask.ndim != 2:
+                        continue
 
-    vanishing_point = None
+                    binary = (mask > 0.0).astype(np.uint8)
+                    if binary.shape != frame_rgb.shape[:2]:
+                        binary = cv2.resize(
+                            binary,
+                            (frame_rgb.shape[1], frame_rgb.shape[0]),
+                            interpolation=cv2.INTER_NEAREST
+                        )
 
-    if left_line is not None and right_line is not None:
+                    if int(binary.sum()) < PERSON_MIN_MASK_AREA:
+                        continue
 
-        a1, b1 = left_line
-        a2, b2 = right_line
+                    ys, xs = np.where(binary > 0)
+                    if xs.size == 0 or ys.size == 0:
+                        continue
 
-        if abs(a1 - a2) > 1e-6:
+                    x1, y1 = int(xs.min()), int(ys.min())
+                    x2, y2 = int(xs.max()) + 1, int(ys.max()) + 1
+                    if x2 > x1 and y2 > y1:
+                        detections.append((x1, y1, x2, y2, confidence))
 
-            y_vp = (b2 - b1) / (a1 - a2)
-            x_vp = a1 * y_vp + b1
-
-            vanishing_point = (
-                int(x_vp),
-                int(y_vp)
-            )
-
-        for line, color in [
-            (left_line, (0, 255, 0)),
-            (right_line, (0, 0, 255))
-        ]:
-
-            a, b = line
-
-            y1 = int(h * 0.30)
-            y2 = h - 1
-
-            x1 = int(a * y1 + b)
-            x2 = int(a * y2 + b)
-
-            cv2.line(
-                annotated,
-                (x1, y1),
-                (x2, y2),
-                color,
-                2
-            )
-
-    if vanishing_point is not None:
-
-        vx, vy = vanishing_point
-
-        if 0 <= vx < w and 0 <= vy < h:
-
-            cv2.circle(
-                annotated,
-                vanishing_point,
-                7,
-                (255, 255, 0),
-                -1
-            )
-
-    return annotated, vanishing_point
+    return non_max_suppression(detections, iou_threshold=0.50)
 
 
-# 6. YOLO PEDESTRIAN DETECTION
-def detect_pedestrians(cropped, frame_road_mask, annotated, yolo_model):
+def box_iou(box_a, box_b):
+    ax1, ay1, ax2, ay2 = box_a
+    bx1, by1, bx2, by2 = box_b
+    ix1, iy1 = max(ax1, bx1), max(ay1, by1)
+    ix2, iy2 = min(ax2, bx2), min(ay2, by2)
+    intersection = max(0, ix2 - ix1) * max(0, iy2 - iy1)
+    area_a = max(0, ax2 - ax1) * max(0, ay2 - ay1)
+    area_b = max(0, bx2 - bx1) * max(0, by2 - by1)
+    union = area_a + area_b - intersection
+    return intersection / union if union > 0 else 0.0
 
-    yolo_results = yolo_model(
-        cropped,
-        conf=CONFIDENCE_THRESHOLD,
-        verbose=False
-    )
 
-    pedestrian_detected = False
-    crossing_detected = False
+def non_max_suppression(detections, iou_threshold=0.50):
+    """Remove duplicate boxes generated by overlapping text prompts."""
+    detections = sorted(detections, key=lambda item: item[4], reverse=True)
+    kept = []
+    for detection in detections:
+        box = detection[:4]
+        if all(box_iou(box, existing[:4]) < iou_threshold for existing in kept):
+            kept.append(detection)
+    return kept
 
-    for result in yolo_results:
 
-        for box in result.boxes:
+class IoUTracker:
+    def __init__(self, iou_threshold=TRACK_IOU_THRESHOLD, max_age=TRACK_MAX_AGE):
+        self.iou_threshold = iou_threshold
+        self.max_age = max_age
+        self.next_id = 1
+        self.tracks = {}
 
-            class_id = int(box.cls[0])
+    def update(self, detections):
+        for track in self.tracks.values():
+            track["age"] += 1
 
-            # COCO class 0 = person
-            if class_id != 0:
+        candidates = []
+        for track_id, track in self.tracks.items():
+            for det_index, detection in enumerate(detections):
+                overlap = box_iou(track["box"], detection[:4])
+                if overlap >= self.iou_threshold:
+                    candidates.append((overlap, track_id, det_index))
+
+        candidates.sort(reverse=True)
+        used_tracks, used_detections = set(), set()
+        assignments = {}
+
+        for overlap, track_id, det_index in candidates:
+            if track_id in used_tracks or det_index in used_detections:
                 continue
+            used_tracks.add(track_id)
+            used_detections.add(det_index)
+            assignments[det_index] = track_id
 
-            pedestrian_detected = True
+        output = []
+        for det_index, detection in enumerate(detections):
+            box = tuple(map(int, detection[:4]))
+            confidence = float(detection[4])
 
-            x1, y1, x2, y2 = map(
-                int,
-                box.xyxy[0].tolist()
-            )
-
-            foot_x = (x1 + x2) // 2
-
-            foot_y = min(
-                frame_road_mask.shape[0] - 1,
-                y2
-            )
-
-            # here you can change radius for larger or smaller area around the foot point
-            radius = 8
-
-            y_min = max(0, foot_y - radius)
-            y_max = min(
-                frame_road_mask.shape[0],
-                foot_y + radius + 1
-            )
-
-            x_min = max(0, foot_x - radius)
-            x_max = min(
-                frame_road_mask.shape[1],
-                foot_x + radius + 1
-            )
-
-            region = frame_road_mask[
-                y_min:y_max,
-                x_min:x_max
-            ]
-
-            road_ratio = (
-                np.count_nonzero(region) / region.size
-                if region.size > 0 else 0
-            )
-
-            if road_ratio > 0.4:
-
-                crossing_detected = True
-
-                color = (255, 0, 0)
-                label = "Person on road"
-
-                print("Person on road detected!")
-
+            if det_index in assignments:
+                track_id = assignments[det_index]
             else:
+                track_id = self.next_id
+                self.next_id += 1
 
-                color = (255, 255, 0)
-                label = "Person"
+            self.tracks[track_id] = {"box": box, "age": 0}
+            output.append((box, track_id, confidence))
+
+        self.tracks = {
+            track_id: track
+            for track_id, track in self.tracks.items()
+            if track["age"] <= self.max_age
+        }
+        return output
+
+def draw_road_boundaries(frame, road_mask):
+
+    contours, _ = cv2.findContours(
+        road_mask,
+        cv2.RETR_EXTERNAL,
+        cv2.CHAIN_APPROX_SIMPLE
+    )
+
+    contours = [
+        contour for contour in contours
+        if cv2.contourArea(contour) > 500
+    ]
+
+    cv2.drawContours(
+        frame,
+        contours,
+        -1,
+        (0, 255, 255),
+        2
+    )
+
+
+def check_foot_on_road(road_mask, x, y):
+
+    height, width = road_mask.shape
+    radius_x = 1
+    radius_y = 1
+
+    x1 = max(0, x - radius_x)
+    x2 = min(width, x + radius_x + 1)
+
+    y1 = max(0, y - radius_y)
+    y2 = min(height, y + radius_y + 1)
+
+    region = road_mask[y1:y2, x1:x2]
+
+    if region.size == 0:
+        return False
+
+    overlap = np.mean(region > 0)
+
+    return overlap >= FOOT_ROAD_THRESHOLD
+
+def estimate_movement(track_history, track_id):
+
+    positions = track_history[track_id]
+
+    if len(positions) < 5:
+        return "TRACKING"
+
+    old_x, old_y = positions[0]
+    new_x, new_y = positions[-1]
+
+    dx = new_x - old_x
+    dy = new_y - old_y
+
+    if abs(dx) < 8 and abs(dy) < 8:
+        return "STATIONARY"
+
+    if abs(dx) > abs(dy):
+        return "MOVING LEFT" if dx < 0 else "MOVING RIGHT"
+
+    return "MOVING UP" if dy < 0 else "MOVING DOWN"
+
+def get_center_crop(frame):
+    h, w = frame.shape[:2]
+    if size_offset == True:
+        start_x =w // 3 - 300 
+        end_x = (2 * w) // 3 + 300
+    else:
+        start_x = 0
+        end_x = w 
+
+    cropped = frame[:, start_x:end_x]
+
+    return cropped, start_x, end_x
+
+
+def process_video():
+    count = 0
+    video_path = Path(VIDEO_PATH)
+
+    if not video_path.exists():
+        raise FileNotFoundError(
+            f"Video not found: {video_path}"
+        )
+
+    sam3_model, sam3_processor = load_models()
+    pedestrian_tracker = IoUTracker()
+
+    cap = cv2.VideoCapture(str(video_path))
+
+    if not cap.isOpened():
+        raise RuntimeError("Could not open input video.")
+
+    fps = cap.get(cv2.CAP_PROP_FPS)
+
+    if not fps or fps <= 0:
+        fps = 30.0
+
+    width = int(cap.get(cv2.CAP_PROP_FRAME_WIDTH))
+    height = int(cap.get(cv2.CAP_PROP_FRAME_HEIGHT))
+
+    total_frames = int(cap.get(cv2.CAP_PROP_FRAME_COUNT))
+
+    output_path = Path(OUTPUT_PATH)
+
+    output_path.parent.mkdir(
+        parents=True,
+        exist_ok=True
+    )
+
+    fourcc = cv2.VideoWriter_fourcc(*"mp4v")
+
+    writer = cv2.VideoWriter(
+        str(output_path),
+        fourcc,
+        fps,
+        (width, height)
+    )
+
+    if not writer.isOpened():
+        raise RuntimeError("Could not create output video.")
+
+    frame_number = 0
+
+    road_mask = np.zeros(
+        (height, width),
+        dtype=np.uint8
+    )
+
+    track_history = defaultdict(
+        lambda: deque(maxlen=TRACK_HISTORY)
+    )
+
+    print("\nStarting video processing...")
+    print("Total frames:", total_frames)
+
+    try:
+
+        while True:
+            if count >= total_frames / n:
+                break
+            count += 1
+            ret, frame = cap.read()
+
+            if not ret:
+                break
+
+            frame_number += 1
+
+            if (
+                frame_number == 1
+                or (frame_number - 1) % SAM_EVERY_N_FRAMES == 0
+            ):
+
+                cropped_frame, start_x, end_x = get_center_crop(frame)
+
+                frame_rgb = cv2.cvtColor(
+                    cropped_frame,
+                    cv2.COLOR_BGR2RGB
+                )
+
+                frame_rgb = enhance_image(frame_rgb)
+
+                with torch.inference_mode():
+
+                    cropped_road_mask = get_sam3_mask(
+                        sam3_processor,
+                        frame_rgb, ROAD_MASK_THRESHOLD
+                    )
+
+                cropped_road_mask = remove_small_road_regions(
+                    cropped_road_mask,
+                    min_area=2000
+                )
+
+                road_mask = np.zeros(
+                    (height, width),
+                    dtype=np.uint8
+                )
+
+                road_mask[:, start_x:end_x] = cropped_road_mask
+
+            overlay = frame.copy()
+
+            overlay[road_mask > 0] = (
+                0.55 * overlay[road_mask > 0]
+                + 0.45 * np.array([0, 180, 0])
+            ).astype(np.uint8)
+
+            frame = cv2.addWeighted(
+                overlay,
+                0.55,
+                frame,
+                0.45,
+                0
+            )
+
+            draw_road_boundaries(
+                frame,
+                road_mask
+            )
+
+            cropped_frame, start_x, end_x = get_center_crop(frame)
+            cropped_rgb = cv2.cvtColor(cropped_frame, cv2.COLOR_BGR2RGB)
+            enhanced_rgb = enhance_image(cropped_rgb)
+
+            detections = get_sam3_person_detections(
+                sam3_processor,
+                enhanced_rgb,
+                PERSON_CONFIDENCE
+            )
+            tracked_people = pedestrian_tracker.update(detections)
+
+            person_count = 0
+            crossing_count = 0
+
+            for (box_coords, track_id, confidence) in tracked_people:
+                x1, y1, x2, y2 = box_coords
+
+                x1 += start_x
+                x2 += start_x
+
+                person_count += 1
+
+                foot_x = (x1 + x2) // 2
+                foot_y = y2
+
+                track_history[track_id].append((foot_x, foot_y))
+                movement = estimate_movement(track_history, track_id)
+
+                on_road = check_foot_on_road(
+                    road_mask, foot_x, foot_y
+                )
+
+                if on_road:
+                    status = "POSSIBLE ROAD CROSSING"
+                    color = (0, 165, 255)
+                    crossing_count += 1
+                else:
+                    status = "NOT ON ROAD"
+                    color = (255, 100, 0)
+
+                cv2.rectangle(frame, (x1, y1), (x2, y2), color, 2)
+                cv2.circle(frame, (foot_x, foot_y), 5, (0, 0, 255), -1)
+
+                label = f"Person {track_id} {confidence:.2f}"
+                cv2.putText(
+                    frame, label, (x1, max(20, y1 - 30)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.55, color, 2
+                )
+                cv2.putText(
+                    frame, status, (x1, max(40, y1 - 10)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, color, 2
+                )
+                cv2.putText(
+                    frame, movement, (x1, min(height - 10, y2 + 20)),
+                    cv2.FONT_HERSHEY_SIMPLEX, 0.48, (255, 255, 255), 2
+                )
 
             cv2.rectangle(
-                annotated,
-                (x1, y1),
-                (x2, y2),
-                color,
-                2
-            )
-
-            cv2.circle(
-                annotated,
-                (foot_x, foot_y),
-                5,
-                (255, 0, 255),
+                frame,
+                (10, 10),
+                (370, 105),
+                (20, 20, 20),
                 -1
             )
 
             cv2.putText(
-                annotated,
-                label,
-                (x1, max(20, y1 - 10)),
+                frame,
+                "SAM 3 Pedestrian Detection",
+                (20, 35),
                 cv2.FONT_HERSHEY_SIMPLEX,
-                0.6,
-                color,
+                0.7,
+                (255, 255, 255),
                 2
             )
 
-    return annotated, pedestrian_detected, crossing_detected
-
-
-# 7. PROCESS ALL FRAMES
-def process_frames(all_img_paths, yolo_model):
-
-    crossing_frames = []
-    results_summary = []
-
-    for frame_index, img_path in enumerate(all_img_paths):
-
-        print(
-            f"\rProcessing frame {frame_index + 1}/{len(all_img_paths)}",
-            end=""
-        )
-
-        frame = cv2.imread(img_path)
-
-        if frame is None:
-            continue
-
-        frame_rgb = cv2.cvtColor(
-            frame,
-            cv2.COLOR_BGR2RGB
-        )
-
-        h, w, _ = frame_rgb.shape
-
-        # our frame size were too large, we used this to focus on main part of the frame, you can adjust these values or remove them for your project
-        start_x = max(0, w // 3 - 300)
-        end_x = min(w, 2 * (w // 3) + 300)
-
-        if end_x <= start_x:
-            continue
-
-        cropped = frame_rgb[:, start_x:end_x]
-
-        cropped_enhanced = enhance_image(cropped)
-
-        frame_road_mask = segment_road_sam3(
-            cropped_enhanced
-        )
-
-        frame_road_mask = remove_small_road_regions(
-            frame_road_mask,
-            min_area=MIN_ROAD_AREA
-        )
-
-        annotated = cropped.copy()
-
-        annotated, vanishing_point = extract_road_lines(
-            frame_road_mask,
-            annotated
-        )
-
-        annotated, pedestrian_detected, crossing_detected = \
-            detect_pedestrians(
-                cropped,
-                frame_road_mask,
-                annotated,
-                yolo_model
+            cv2.putText(
+                frame,
+                f"Frame: {frame_number}/{total_frames}",
+                (20, 60),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.5,
+                (255, 255, 255),
+                1
             )
 
-        if crossing_detected:
+            cv2.putText(
+                frame,
+                f"Pedestrians: {person_count} | Possible crossings: {crossing_count}",
+                (20, 85),
+                cv2.FONT_HERSHEY_SIMPLEX,
+                0.48,
+                (0, 255, 255),
+                1
+            )
 
-            crossing_frames.append(
-                (
-                    img_path,
-                    annotated.copy(),
-                    frame_road_mask.copy()
+            writer.write(frame)
+
+            cv2.imshow(
+                "Pedestrian Crossing Detection",
+                frame
+            )
+
+            if cv2.waitKey(1) & 0xFF == ord("q"):
+                print("Processing stopped by user.")
+                break
+
+            if frame_number % 30 == 0:
+                print(
+                    f"Processed {frame_number}/{total_frames} frames"
                 )
-            )
 
-        results_summary.append({
-            "frame": os.path.basename(img_path),
-            "pedestrian_detected": pedestrian_detected,
-            "crossing_detected": crossing_detected,
-            "vanishing_point": vanishing_point
-        })
+    finally:
 
-    print("\nProcessing completed!")
+        cap.release()
+        writer.release()
+        cv2.destroyAllWindows()
 
-    return crossing_frames, results_summary
+        del sam3_processor
+        del sam3_model
 
+        if torch.cuda.is_available():
+            torch.cuda.empty_cache()
+    print("Output saved to:")
+    print(output_path)
 
-# 8. DISPLAY RESULTS
-def display_results(results_summary, crossing_frames):
-    print(
-        "Total frames:",
-        len(results_summary)
-    )
-
-    print(
-        "Frames with detected pedestrians:",
-        sum(x["pedestrian_detected"] for x in results_summary)
-    )
-
-    print(
-        "Frames with possible road crossings:",
-        sum(x["crossing_detected"] for x in results_summary)
-    )
-
-    if crossing_frames:
-
-        first_path, first_annotated, first_mask = crossing_frames[0]
-
-        print("First possible crossing:", first_path)
-
-        plt.figure(figsize=(15, 6))
-
-        plt.subplot(1, 2, 1)
-
-        plt.imshow(first_annotated)
-
-        plt.title("Pedestrian / Possible Road Crossing")
-
-        plt.axis("off")
-
-        plt.subplot(1, 2, 2)
-
-        plt.imshow(first_mask, cmap="gray")
-
-        plt.title("SAM 3 Road Mask")
-
-        plt.axis("off")
-
-        plt.show()
-
-    else:
-
-        print("No possible road crossings detected.")
-
-
-# 9. MAIN FUNCTION
-def main():
-
-    check_sam3()
-
-    print("Loading YOLOv8...")
-
-    yolo_model = YOLO(YOLO_MODEL)
-
-    print("YOLO loaded successfully!")
-
-    all_img_paths = sorted(
-        glob.glob(
-            os.path.join(IMAGE_FOLDER, "img_*.jpg")
-        )
-    )
-
-    print(
-        f"Found {len(all_img_paths)} images to process."
-    )
-
-    if len(all_img_paths) == 0:
-
-        raise RuntimeError(
-            "No images found in the input folder."
-        )
-
-    crossing_frames, results_summary = process_frames(
-        all_img_paths,
-        yolo_model
-    )
-
-    display_results(
-        results_summary,
-        crossing_frames
-    )
-
-# 10. EXECUTION
 if __name__ == "__main__":
-
-    main()
+    process_video()
