@@ -2,6 +2,5 @@ numpy
 opencv-python
 torch
 torchvision
-matplotlib
 Pillow
-ultralytics
+matplotlib
