@@ -1,4 +1,4 @@
-# Road Segmentation and Pedestrian Possible Crossing Point Detection for Autonomous Driving
+# Road Segmentation and Pedestrian Possible Crossing Point Detection
 
 ## Overview
 The system uses **Meta's Segment Anything Model 3 (SAM 3)** for both road segmentation and pedestrian detection. A custom IoU-based tracker follows pedestrians across video frames, estimates their movement, and checks whether their foot positions overlap with the segmented road.
