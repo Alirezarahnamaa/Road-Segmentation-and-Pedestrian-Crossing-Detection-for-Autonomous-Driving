@@ -5,7 +5,7 @@ The system uses **Meta's Segment Anything Model 3 (SAM 3)** for both road segmen
 
 ## Demo
 
-![Pedestrian Detection Demo](images/detection_demo.gif)
+![Pedestrian Detection Demo](images/output.gif)
 
 ## Key Features
 
